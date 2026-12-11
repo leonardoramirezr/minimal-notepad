@@ -110,6 +110,32 @@ class EditorTextView: NSTextView {
     }
 }
 
+/// Holds the editor or the Markdown preview, with the find bar floating over its top-right corner.
+final class BodyView: NSView {
+    weak var findBar: FindBarView?
+
+    private let findBarTopMargin: CGFloat = 8
+    /// Leaves room for the scroller.
+    private let findBarRightMargin: CGFloat = 20
+
+    override func resizeSubviews(withOldSize oldSize: NSSize) {
+        super.resizeSubviews(withOldSize: oldSize)
+        layoutFindBar()
+    }
+
+    /// Pins the bar to the top-right corner, narrowing it when the editor is narrow.
+    func layoutFindBar() {
+        guard let findBar, findBar.superview === self else { return }
+        let width = min(FindBarView.preferredWidth, max(bounds.width - 2 * findBarRightMargin, 0))
+        findBar.frame = NSRect(
+            x: bounds.width - findBarRightMargin - width,
+            y: bounds.height - findBarTopMargin - FindBarView.height,
+            width: width,
+            height: FindBarView.height
+        )
+    }
+}
+
 class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuItemValidation {
     var window: NSWindow!
     let defaults = UserDefaults.standard
@@ -131,7 +157,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuI
 
     var markdownSwitch: NSSwitch!
     var centerSwitch: NSSwitch!
-    var bodyContainer: NSView!
+    var bodyContainer: BodyView!
+
+    var findBar: FindBarView?
+    var isFindBarVisible: Bool { findBar?.superview != nil }
+
+    /// Whichever of the editor and the Markdown preview is showing.
+    var visibleTextView: NSTextView { markdownSwitch.state == .on ? previewTextView : textView }
 
     let topBarHeight: CGFloat = 32
 
@@ -166,7 +198,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuI
         let topBar = makeTopBar(width: windowWidth, containerHeight: windowHeight)
         container.addSubview(topBar)
 
-        let body = NSView(frame: NSRect(x: 0, y: 0, width: windowWidth, height: windowHeight - topBarHeight))
+        let body = BodyView(frame: NSRect(x: 0, y: 0, width: windowWidth, height: windowHeight - topBarHeight))
         body.autoresizingMask = [.width, .height]
         body.autoresizesSubviews = true
         container.addSubview(body)
@@ -251,6 +283,23 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuI
         editMenu.addItem(plainPasteItem)
         editMenu.addItem(NSMenuItem.separator())
         editMenu.addItem(withTitle: "Select All", action: Selector(("selectAll:")), keyEquivalent: "a")
+        editMenu.addItem(NSMenuItem.separator())
+
+        let findMenuItem = NSMenuItem(title: "Find", action: nil, keyEquivalent: "")
+        editMenu.addItem(findMenuItem)
+        let findMenu = NSMenu(title: "Find")
+        findMenuItem.submenu = findMenu
+
+        for (title, action, keyEquivalent) in [
+            ("Find…", #selector(showFindBar(_:)), "f"),
+            ("Find Next", #selector(findNextMatch(_:)), "g"),
+            ("Find Previous", #selector(findPreviousMatch(_:)), "G"),
+            ("Use Selection for Find", #selector(useSelectionForFind(_:)), "e"),
+        ] {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: keyEquivalent)
+            item.target = self
+            findMenu.addItem(item)
+        }
 
         let viewMenuItem = NSMenuItem()
         mainMenu.addItem(viewMenuItem)
@@ -377,7 +426,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuI
         scrollView.hasVerticalScroller = true
         scrollView.autoresizingMask = [.width, .height]
 
-        let textView = EditorTextView(frame: scrollView.bounds)
+        // TextKit 1, like the preview: the find bar highlights matches with temporary
+        // attributes, which TextKit 2 text views don't reliably draw.
+        let textView = EditorTextView(usingTextLayoutManager: false)
+        textView.frame = scrollView.bounds
+        textView.textContainer?.containerSize = NSSize(
+            width: scrollView.bounds.width,
+            height: CGFloat.greatestFiniteMagnitude
+        )
+        textView.textContainer?.widthTracksTextView = true
         textView.isRichText = false
         textView.font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
         textView.textContainerInset = editBaseInset
@@ -410,7 +467,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuI
         scrollView.hasVerticalScroller = true
         scrollView.autoresizingMask = [.width, .height]
 
-        let textView = NSTextView(frame: scrollView.bounds)
+        // TextKit 1, which tables need anyway, so the find bar can highlight matches.
+        let textView = NSTextView(usingTextLayoutManager: false)
+        textView.frame = scrollView.bounds
+        textView.textContainer?.containerSize = NSSize(
+            width: scrollView.bounds.width,
+            height: CGFloat.greatestFiniteMagnitude
+        )
+        textView.textContainer?.widthTracksTextView = true
         textView.isRichText = true
         textView.isEditable = false
         textView.isSelectable = true
@@ -434,14 +498,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuI
             renderPreview()
             editScrollView.removeFromSuperview()
             previewScrollView.frame = bodyContainer.bounds
-            bodyContainer.addSubview(previewScrollView)
+            // Below the find bar, if it's open.
+            bodyContainer.addSubview(previewScrollView, positioned: .below, relativeTo: nil)
         } else {
             previewScrollView.removeFromSuperview()
             editScrollView.frame = bodyContainer.bounds
-            bodyContainer.addSubview(editScrollView)
+            bodyContainer.addSubview(editScrollView, positioned: .below, relativeTo: nil)
             window.makeFirstResponder(textView)
         }
         updateCenteringInsets()
+        if isFindBarVisible {
+            findBar?.target = visibleTextView
+        }
     }
 
     @objc func toggleCenteredLayout(_ sender: NSSwitch) {
@@ -529,6 +597,76 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuI
         previewTextView.textStorage?.setAttributedString(
             MarkdownRenderer.render(textView.string, baseSize: previewBaseSize, typeface: typeface)
         )
+        findBar?.textDidChange(in: previewTextView)
+    }
+
+    // MARK: - Find
+
+    /// `⌘F` from the editor searches for the selected text, if it's short enough.
+    @objc func showFindBar(_ sender: Any?) {
+        let bar = presentFindBar()
+        if let selection = selectedTextForFind() {
+            bar.useQuery(selection)
+        }
+        bar.focusField()
+    }
+
+    @objc func findNextMatch(_ sender: Any?) {
+        presentFindBar().findNext()
+    }
+
+    @objc func findPreviousMatch(_ sender: Any?) {
+        presentFindBar().findPrevious()
+    }
+
+    /// Searches for the selected text without leaving the editor.
+    @objc func useSelectionForFind(_ sender: Any?) {
+        guard let selection = selectedTextForFind() else {
+            NSSound.beep()
+            return
+        }
+        presentFindBar().useQuery(selection)
+    }
+
+    /// The selection in the text being searched, while that text has the focus and the
+    /// selection is short enough to search for: one line, up to 1,000 characters.
+    private func selectedTextForFind() -> String? {
+        let view = visibleTextView
+        guard window.firstResponder === view else { return nil }
+        let range = view.selectedRange()
+        guard range.length > 0, range.length <= 1000 else { return nil }
+        let text = (view.string as NSString).substring(with: range)
+        guard !text.contains(where: \.isNewline) else { return nil }
+        return text
+    }
+
+    /// Shows the find bar, if it isn't showing yet, without moving the focus.
+    private func presentFindBar() -> FindBarView {
+        let bar = findBar ?? makeFindBar()
+        if bar.superview == nil {
+            bodyContainer.addSubview(bar)
+            bodyContainer.layoutFindBar()
+            bar.target = visibleTextView
+        }
+        return bar
+    }
+
+    private func makeFindBar() -> FindBarView {
+        let bar = FindBarView(frame: NSRect(x: 0, y: 0, width: FindBarView.preferredWidth, height: FindBarView.height))
+        bar.onClose = { [weak self] in
+            self?.hideFindBar()
+        }
+        bodyContainer.findBar = bar
+        findBar = bar
+        return bar
+    }
+
+    /// Removes the highlights and goes back to the text, with the current match selected.
+    private func hideFindBar() {
+        guard let bar = findBar, bar.superview != nil else { return }
+        bar.target = nil
+        bar.removeFromSuperview()
+        window.makeFirstResponder(visibleTextView)
     }
 
     // MARK: - LLM Responds
@@ -570,7 +708,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuI
         guard let panel = llmPanel else { return }
         saveLLMPanelState()
         if let responder = window.firstResponder as? NSView, responder.isDescendant(of: panel) {
-            window.makeFirstResponder(markdownSwitch.state == .on ? previewTextView : textView)
+            window.makeFirstResponder(visibleTextView)
         }
         panel.removeFromSuperview()
         splitView.adjustSubviews()
@@ -633,6 +771,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuI
             return llmPanel?.isResponding != true
         case #selector(stopLLMResponse(_:)):
             return llmPanel?.isResponding == true
+        case #selector(useSelectionForFind(_:)):
+            return selectedTextForFind() != nil
         default:
             return true
         }
@@ -642,6 +782,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuI
         if let textView = notification.object as? NSTextView {
             defaults.set(textView.string, forKey: key)
             defaults.synchronize()
+            findBar?.textDidChange(in: textView)
         }
     }
 

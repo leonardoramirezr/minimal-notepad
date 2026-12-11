@@ -29,6 +29,11 @@ scratchpad.
   nested and task lists, quotes, tables and horizontal rules. Text without any
   formatting, and code copied from an editor or a terminal, is pasted as it is.
   `Edit ▸ Paste as Plain Text` (`⌥⇧⌘V`) pastes without converting.
+- **Find** — `Edit ▸ Find ▸ Find…` (`⌘F`) opens a find box in the top-right
+  corner of the editor, or of the Markdown preview while it's showing. It
+  searches as you type and highlights every match; lit buttons choose whether
+  the search matches case, whole words or diacritics (`a ≠ á`, `n ≠ ñ`), or
+  takes a regular expression. See [Find](#find).
 - **Centered / focus layout** — the "Center" switch constrains text to a
   fixed page width and centers it in the window, for a more comfortable
   reading and writing measure on wide screens.
@@ -54,6 +59,39 @@ scratchpad.
   out of your way immediately.
 - **Tiny footprint** — a single-window AppKit app with no external
   dependencies, compiled directly with `swiftc`.
+
+## Find
+
+`Edit ▸ Find ▸ Find…` (`⌘F`) opens a find box in the top-right corner of the
+text: the editor, or the Markdown preview while it's showing. With text
+selected on one line, it searches for that text straight away.
+
+- It searches as you type, highlights every match and selects the first one
+  after the cursor. The box shows which match is selected and how many there
+  are, such as *2 of 5*.
+- `Return` or `⌘G` goes to the next match and `⇧Return` or `⇧⌘G` to the
+  previous one, going round at the end; the arrows in the box do the same.
+- `Esc` or the close button closes the box, leaving the match selected.
+- `⌘E` (`Use Selection for Find`) searches for the selected text without
+  leaving the editor.
+
+Four buttons to the right of the search field choose how text matches. Each
+one is lit while it's on and dimmed while it's off:
+
+| Button | Option | While it's on |
+| --- | --- | --- |
+| `Aa` | Match Case | `Note` doesn't find `note`. |
+| `ab` | Match Whole Words | `cat` finds `cat`, but not the `cat` in `catalog`. |
+| `á` | Match Diacritics | `a` doesn't find `á` and `n` doesn't find `ñ`. Off, `cafe` finds `café`. |
+| `.*` | Regular Expression | The search is a regular expression ([ICU syntax](https://unicode-org.github.io/icu/userguide/strings/regexp.html)). |
+
+The regular expression stands on its own: turning it on turns the other three
+off, and they can't be turned on again until it's off, when they come back as
+they were. It's used exactly as written, so it matches case unless it starts
+with `(?i)`, and `^` and `$` match at the start and end of every line. While
+the expression can't be compiled the box says *Invalid regex*.
+
+The options are remembered between launches.
 
 ## LLM Responds
 
@@ -124,6 +162,8 @@ Builds the app and copies it to `/Applications/Scratchpad.app`.
 src/
   main.swift              # App entry point
   AppDelegate.swift        # Window, UI layout, and app lifecycle
+  FindBar.swift            # Find box (search field, option toggles, match highlighting)
+  TextSearch.swift         # Finds matches: case, whole words, diacritics or a regular expression
   MarkdownRenderer.swift   # Custom Markdown → NSAttributedString renderer
   RichTextPaste.swift      # Reads pasted rich text (HTML, web archives, RTF) as Markdown
   HTMLParser.swift         # Forgiving HTML parser for pasteboard fragments
