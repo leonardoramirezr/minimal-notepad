@@ -36,6 +36,12 @@ scratchpad.
   (`a ≠ á`, `n ≠ ñ`), or takes a regular expression. `Find and Replace…`
   (`⌥⌘F`) adds a row to replace one match or all of them. See
   [Find and replace](#find-and-replace).
+- **Line numbers** — the "Line numbers" switch (or `View ▸ Show Line Numbers`)
+  numbers the lines in the left margin, with the cursor's line brighter. A
+  wrapped line keeps a single number. In the Markdown preview each heading,
+  paragraph, list item, quote, line of code and table row shows the number of
+  the Markdown line it came from, so the same number points at the same text in
+  both views. The choice is remembered between launches.
 - **Centered / focus layout** — the "Center" switch constrains text to a
   fixed page width and centers it in the window, for a more comfortable
   reading and writing measure on wide screens.
@@ -183,6 +189,7 @@ src/
   main.swift              # App entry point
   AppDelegate.swift        # Window, UI layout, and app lifecycle
   FindBar.swift            # Find and replace box (fields, option toggles, match highlighting)
+  NumberedTextView.swift   # Text view with line numbers in its margin (editor and preview)
   TextSearch.swift         # Finds matches (case, whole words, diacritics, regex) and their replacements
   MarkdownRenderer.swift   # Custom Markdown → NSAttributedString renderer
   RichTextPaste.swift      # Reads pasted rich text (HTML, web archives, RTF) as Markdown

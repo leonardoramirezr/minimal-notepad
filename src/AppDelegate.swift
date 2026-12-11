@@ -1,7 +1,7 @@
 import AppKit
 import Foundation
 
-class EditorTextView: NSTextView {
+class EditorTextView: NumberedTextView {
     private var isPastingPlainText = false
 
     /// Rich text (from a browser, Word, Google Docs, Pages, Notes…) is pasted as its Markdown.
@@ -152,20 +152,29 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuI
     var isLLMPanelVisible: Bool { llmPanel?.superview != nil }
 
     var editScrollView: NSScrollView!
-    var textView: NSTextView!
+    var textView: EditorTextView!
 
     var previewScrollView: NSScrollView!
-    var previewTextView: NSTextView!
+    var previewTextView: NumberedTextView!
 
     var markdownSwitch: NSSwitch!
     var centerSwitch: NSSwitch!
+    var lineNumbersSwitch: NSSwitch!
+
+    let lineNumbersKey = "showsLineNumbers"
+    var showsLineNumbers = false
     var bodyContainer: BodyView!
 
     var findBar: FindBarView?
     var isFindBarVisible: Bool { findBar?.superview != nil }
 
     /// Whichever of the editor and the Markdown preview is showing.
-    var visibleTextView: NSTextView { markdownSwitch.state == .on ? previewTextView : textView }
+    var visibleTextView: NSTextView {
+        if markdownSwitch.state == .on {
+            return previewTextView
+        }
+        return textView
+    }
 
     let topBarHeight: CGFloat = 32
 
@@ -190,6 +199,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuI
         registerBundledFonts()
         fontSize = storedFontSize()
         typeface = defaults.string(forKey: typefaceKey).flatMap(Typeface.init(rawValue:)) ?? .serif
+        showsLineNumbers = defaults.bool(forKey: lineNumbersKey)
 
         let windowWidth: CGFloat = 600
         let windowHeight: CGFloat = 432
@@ -208,6 +218,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuI
 
         setUpEditView(in: body)
         setUpPreviewView()
+        applyLineNumberFontSize()
+        setLineNumbersVisible(showsLineNumbers)
 
         let splitView = NSSplitView(frame: container.frame)
         splitView.isVertical = true
@@ -310,6 +322,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuI
         mainMenu.addItem(viewMenuItem)
         let viewMenu = NSMenu(title: "View")
         viewMenuItem.submenu = viewMenu
+
+        let lineNumbersItem = NSMenuItem(
+            title: "Show Line Numbers",
+            action: #selector(toggleLineNumbers(_:)),
+            keyEquivalent: ""
+        )
+        lineNumbersItem.target = self
+        viewMenu.addItem(lineNumbersItem)
 
         let llmPanelItem = NSMenuItem(
             title: "Show LLM Responds",
@@ -418,10 +438,30 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuI
         )
         centerLabel.autoresizingMask = [.minXMargin]
 
+        let (lineNumbersToggle, lineNumbersLabel) = makeToggleGroup(
+            title: "Line numbers",
+            action: #selector(toggleLineNumbers(_:))
+        )
+        self.lineNumbersSwitch = lineNumbersToggle
+
+        lineNumbersToggle.frame.origin = NSPoint(
+            x: centerLabel.frame.minX - groupSpacing - lineNumbersToggle.frame.width,
+            y: (topBarHeight - lineNumbersToggle.frame.height) / 2
+        )
+        lineNumbersToggle.autoresizingMask = [.minXMargin]
+
+        lineNumbersLabel.frame.origin = NSPoint(
+            x: lineNumbersToggle.frame.minX - spacing - lineNumbersLabel.frame.width,
+            y: (topBarHeight - lineNumbersLabel.frame.height) / 2
+        )
+        lineNumbersLabel.autoresizingMask = [.minXMargin]
+
         topBar.addSubview(markdownLabel)
         topBar.addSubview(markdownToggle)
         topBar.addSubview(centerLabel)
         topBar.addSubview(centerToggle)
+        topBar.addSubview(lineNumbersLabel)
+        topBar.addSubview(lineNumbersToggle)
 
         return topBar
     }
@@ -442,7 +482,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuI
         textView.textContainer?.widthTracksTextView = true
         textView.isRichText = false
         textView.font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
-        textView.textContainerInset = editBaseInset
+        textView.setMargins(editBaseInset)
         textView.string = defaults.string(forKey: key) ?? ""
         textView.autoresizingMask = [.width, .height]
         textView.isVerticallyResizable = true
@@ -473,7 +513,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuI
         scrollView.autoresizingMask = [.width, .height]
 
         // TextKit 1, which tables need anyway, so the find bar can highlight matches.
-        let textView = NSTextView(usingTextLayoutManager: false)
+        let textView = NumberedTextView(usingTextLayoutManager: false)
+        // Beside each paragraph, the number of the Markdown line it came from.
+        textView.numbering = .markdownSource
         textView.frame = scrollView.bounds
         textView.textContainer?.containerSize = NSSize(
             width: scrollView.bounds.width,
@@ -484,7 +526,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuI
         textView.isEditable = false
         textView.isSelectable = true
         textView.drawsBackground = true
-        textView.textContainerInset = previewBaseInset
+        textView.setMargins(previewBaseInset)
         textView.autoresizingMask = [.width, .height]
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = true
@@ -532,15 +574,40 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuI
         applyCentering(to: previewTextView, baseInset: previewBaseInset)
     }
 
-    private func applyCentering(to textView: NSTextView, baseInset: NSSize) {
+    private func applyCentering(to textView: NumberedTextView, baseInset: NSSize) {
         guard let clipWidth = textView.enclosingScrollView?.contentView.bounds.width, clipWidth > 0 else { return }
 
         if isCentered {
             let inset = max((clipWidth - pageWidth) / 2, centerMinMargin)
-            textView.textContainerInset = NSSize(width: inset, height: baseInset.height)
+            textView.setMargins(NSSize(width: inset, height: baseInset.height))
         } else {
-            textView.textContainerInset = baseInset
+            textView.setMargins(baseInset)
         }
+    }
+
+    // MARK: - Line numbers
+
+    @objc func toggleLineNumbers(_ sender: Any?) {
+        if let toggle = sender as? NSSwitch {
+            setLineNumbersVisible(toggle.state == .on)
+        } else {
+            setLineNumbersVisible(!showsLineNumbers)
+        }
+    }
+
+    /// Line numbers show in the editor and in the Markdown preview, and are remembered.
+    private func setLineNumbersVisible(_ visible: Bool) {
+        showsLineNumbers = visible
+        defaults.set(visible, forKey: lineNumbersKey)
+        lineNumbersSwitch.state = visible ? .on : .off
+        textView.showsLineNumbers = visible
+        previewTextView.showsLineNumbers = visible
+    }
+
+    /// The numbers are a little smaller than the text beside them.
+    private func applyLineNumberFontSize() {
+        textView.lineNumberFontSize = max((fontSize * 0.8).rounded(), 9)
+        previewTextView.lineNumberFontSize = max((previewBaseSize * 0.8).rounded(), 9)
     }
 
     // MARK: - Settings
@@ -581,6 +648,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuI
         defaults.set(Double(size), forKey: fontSizeKey)
 
         textView.font = NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
+        applyLineNumberFontSize()
         if markdownSwitch.state == .on {
             renderPreview()
         }
@@ -783,6 +851,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuI
         switch menuItem.action {
         case #selector(toggleLLMPanel(_:)):
             menuItem.title = isLLMPanelVisible ? "Hide LLM Responds" : "Show LLM Responds"
+            return true
+        case #selector(toggleLineNumbers(_:)):
+            menuItem.title = showsLineNumbers ? "Hide Line Numbers" : "Show Line Numbers"
             return true
         case #selector(requestLLMResponse(_:)):
             return llmPanel?.isResponding != true

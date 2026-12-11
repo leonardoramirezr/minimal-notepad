@@ -1,17 +1,23 @@
 import AppKit
 
 enum MarkdownRenderer {
+    /// Set on each rendered paragraph to the number (from 1) of the Markdown line it came
+    /// from, so the preview can show the same line numbers as the editor.
+    static let sourceLineAttribute = NSAttributedString.Key("ScratchpadSourceLine")
+
     static func render(_ markdown: String, baseSize: CGFloat = 15, typeface: Typeface = .serif) -> NSAttributedString {
         let result = NSMutableAttributedString()
         let lines = markdown.components(separatedBy: "\n")
         var i = 0
-        var paragraphBuffer: [(indent: Int, text: String)] = []
+        var paragraphBuffer: [(indent: Int, text: String, line: Int)] = []
 
         func flushParagraph() {
             guard !paragraphBuffer.isEmpty else { return }
-            let lines = paragraphBuffer
+            let entries = paragraphBuffer
             paragraphBuffer.removeAll()
-            appendParagraph(lines, to: result, baseSize: baseSize, typeface: typeface)
+            let start = result.length
+            appendParagraph(entries.map { (indent: $0.indent, text: $0.text) }, to: result, baseSize: baseSize, typeface: typeface)
+            markSourceLines(entries.map { $0.line }, in: result, from: start)
         }
 
         while i < lines.count {
@@ -24,15 +30,21 @@ enum MarkdownRenderer {
                 continue
             }
 
+            // Line numbers count from 1.
+            let lineNumber = i + 1
+
             if isThematicBreak(trimmed) {
                 flushParagraph()
+                let start = result.length
                 appendHorizontalRule(to: result)
+                markSourceLines([lineNumber], in: result, from: start)
                 i += 1
                 continue
             }
 
             if trimmed.hasPrefix("```") {
                 flushParagraph()
+                let start = result.length
                 var codeLines: [String] = []
                 i += 1
                 while i < lines.count, !lines[i].trimmingCharacters(in: .whitespaces).hasPrefix("```") {
@@ -41,19 +53,27 @@ enum MarkdownRenderer {
                 }
                 i += 1
                 appendCodeBlock(codeLines.joined(separator: "\n"), to: result, baseSize: baseSize)
+                // Each line of code is a paragraph; an empty block takes the fence's number.
+                let codeLineNumbers = codeLines.isEmpty
+                    ? [lineNumber]
+                    : Array((lineNumber + 1)...(lineNumber + codeLines.count))
+                markSourceLines(codeLineNumbers, in: result, from: start)
                 continue
             }
 
             if let level = headingLevel(trimmed) {
                 flushParagraph()
+                let start = result.length
                 let text = String(trimmed.drop(while: { $0 == "#" })).trimmingCharacters(in: .whitespaces)
                 appendHeading(text, level: level, to: result, baseSize: baseSize, typeface: typeface)
+                markSourceLines([lineNumber], in: result, from: start)
                 i += 1
                 continue
             }
 
             if trimmed.hasPrefix(">") {
                 flushParagraph()
+                let start = result.length
                 var quoteLines: [String] = []
                 while i < lines.count {
                     let t = lines[i].trimmingCharacters(in: .whitespaces)
@@ -62,11 +82,14 @@ enum MarkdownRenderer {
                     i += 1
                 }
                 appendBlockquote(quoteLines.joined(separator: " "), to: result, baseSize: baseSize, typeface: typeface)
+                // The quote's lines are joined into one paragraph, numbered by its first.
+                markSourceLines([lineNumber], in: result, from: start)
                 continue
             }
 
             if let firstItem = unorderedListItem(trimmed) {
                 flushParagraph()
+                let start = result.length
                 var items = [(indent: leadingSpaceCount(rawLine), text: firstItem)]
                 i += 1
                 while i < lines.count, let item = unorderedListItem(lines[i].trimmingCharacters(in: .whitespaces)) {
@@ -74,11 +97,13 @@ enum MarkdownRenderer {
                     i += 1
                 }
                 appendUnorderedList(items, to: result, baseSize: baseSize, typeface: typeface)
+                markSourceLines(Array(lineNumber..<(lineNumber + items.count)), in: result, from: start)
                 continue
             }
 
             if let firstItem = orderedListItem(trimmed) {
                 flushParagraph()
+                let start = result.length
                 var items = [(indent: leadingSpaceCount(rawLine), number: firstItem.0, text: firstItem.1)]
                 i += 1
                 while i < lines.count, let item = orderedListItem(lines[i].trimmingCharacters(in: .whitespaces)) {
@@ -86,11 +111,13 @@ enum MarkdownRenderer {
                     i += 1
                 }
                 appendOrderedList(items, to: result, baseSize: baseSize, typeface: typeface)
+                markSourceLines(Array(lineNumber..<(lineNumber + items.count)), in: result, from: start)
                 continue
             }
 
             if i + 1 < lines.count, let alignments = tableAlignments(header: trimmed, delimiter: lines[i + 1]) {
                 flushParagraph()
+                let start = result.length
                 var rows = [tableCells(trimmed)]
                 i += 2
                 while i < lines.count, lines[i].contains("|") {
@@ -98,15 +125,43 @@ enum MarkdownRenderer {
                     i += 1
                 }
                 appendTable(rows, alignments: alignments, to: result, baseSize: baseSize, typeface: typeface)
+                // Every cell is a paragraph. The header is on the first line and the rows
+                // follow the delimiter line, which isn't shown.
+                var cellLineNumbers: [Int] = []
+                for row in rows.indices {
+                    let rowLineNumber = row == 0 ? lineNumber : lineNumber + 1 + row
+                    cellLineNumbers += Array(repeating: rowLineNumber, count: alignments.count)
+                }
+                markSourceLines(cellLineNumbers, in: result, from: start)
                 continue
             }
 
-            paragraphBuffer.append((indent: leadingSpaceCount(rawLine), text: trimmed))
+            paragraphBuffer.append((indent: leadingSpaceCount(rawLine), text: trimmed, line: lineNumber))
             i += 1
         }
         flushParagraph()
 
         return result
+    }
+
+    /// Marks the paragraphs appended since `start`, in order, with the Markdown lines they
+    /// came from. Paragraphs past the end of `lineNumbers`, such as the blank one after a
+    /// list, get no number.
+    private static func markSourceLines(_ lineNumbers: [Int], in result: NSMutableAttributedString, from start: Int) {
+        guard !lineNumbers.isEmpty, start < result.length else { return }
+        var paragraphs: [NSRange] = []
+        result.mutableString.enumerateSubstrings(
+            in: NSRange(location: start, length: result.length - start),
+            options: [.byParagraphs, .substringNotRequired]
+        ) { _, _, enclosingRange, stop in
+            paragraphs.append(enclosingRange)
+            if paragraphs.count == lineNumbers.count {
+                stop.pointee = true
+            }
+        }
+        for (range, lineNumber) in zip(paragraphs, lineNumbers) {
+            result.addAttribute(sourceLineAttribute, value: lineNumber, range: range)
+        }
     }
 
     // MARK: - Block detection
