@@ -1,14 +1,15 @@
 import AppKit
 
-/// Floats over the top-right corner of the editor, or the Markdown preview, to search it.
+/// Floats over the top-right corner of the editor, or the Markdown preview, to search it,
+/// and to replace what it finds in the editor.
 ///
 /// It searches as you type, highlights every match and selects the current one. Four
 /// toggles, lit while they're on, choose how the query matches: case, whole words,
 /// diacritics, or a regular expression used exactly as written, which turns the other
-/// three off for as long as it is on.
+/// three off for as long as it is on. A second row, shown with the disclosure button on
+/// the left, replaces the current match or all of them.
 final class FindBarView: NSView, NSTextFieldDelegate {
-    static let preferredWidth: CGFloat = 452
-    static let height: CGFloat = 36
+    static let preferredWidth: CGFloat = 470
 
     /// The text view being searched: the editor, or the Markdown preview while it's shown.
     /// Setting it moves the highlights there; `nil` removes them.
@@ -19,12 +20,19 @@ final class FindBarView: NSView, NSTextFieldDelegate {
             if let oldValue {
                 removeHighlights(from: oldValue)
                 center.removeObserver(self, name: NSTextView.didChangeSelectionNotification, object: oldValue)
+                center.removeObserver(self, name: NSText.didChangeNotification, object: oldValue)
             }
             if let target {
                 center.addObserver(
                     self,
                     selector: #selector(targetSelectionDidChange(_:)),
                     name: NSTextView.didChangeSelectionNotification,
+                    object: target
+                )
+                center.addObserver(
+                    self,
+                    selector: #selector(targetTextDidChange(_:)),
+                    name: NSText.didChangeNotification,
                     object: target
                 )
             }
@@ -35,6 +43,16 @@ final class FindBarView: NSView, NSTextFieldDelegate {
     /// Called when the bar asks to be closed, with Escape or its close button.
     var onClose: (() -> Void)?
 
+    /// Called when the replace row is shown or hidden, so the bar can be given its new height.
+    var onHeightChange: (() -> Void)?
+
+    /// One row, or two while the replace row is showing.
+    var preferredHeight: CGFloat {
+        2 * verticalPadding + rowHeight * (showsReplace ? 2 : 1)
+    }
+
+    private(set) var showsReplace = false
+
     private let defaults = UserDefaults.standard
     private let matchesCaseKey = "findMatchesCase"
     private let matchesWholeWordsKey = "findMatchesWholeWords"
@@ -42,6 +60,9 @@ final class FindBarView: NSView, NSTextFieldDelegate {
     private let usesRegexKey = "findUsesRegex"
 
     private let padding: CGFloat = 6
+    private let verticalPadding: CGFloat = 4
+    private let rowHeight: CGFloat = 28
+    private let disclosureSize = NSSize(width: 16, height: 22)
     private let toggleSize = NSSize(width: 24, height: 22)
     private let iconButtonSize = NSSize(width: 22, height: 22)
     private let minFieldWidth: CGFloat = 80
@@ -49,6 +70,7 @@ final class FindBarView: NSView, NSTextFieldDelegate {
     private let highlightColor = NSColor.systemYellow.withAlphaComponent(0.35)
 
     private var background: NSBox!
+    private var disclosureButton: NSButton!
     private var field: NSTextField!
     private var caseButton: FindOptionButton!
     private var wordButton: FindOptionButton!
@@ -58,12 +80,17 @@ final class FindBarView: NSView, NSTextFieldDelegate {
     private var previousButton: NSButton!
     private var nextButton: NSButton!
     private var closeButton: NSButton!
+    private var replaceField: NSTextField!
+    private var replaceButton: NSButton!
+    private var replaceAllButton: NSButton!
 
     private var options = SearchOptions()
     /// Every match in the target, in order and without overlaps.
     private var matches: [NSRange] = []
     /// Why the query doesn't compile as a regular expression, when it doesn't.
     private var patternError: String?
+    /// Shown instead of the match count, such as "Replaced 12", until the next search.
+    private var notice: String?
 
     override var isFlipped: Bool { true }
 
@@ -77,6 +104,7 @@ final class FindBarView: NSView, NSTextFieldDelegate {
         )
         buildContent()
         updateOptionButtons()
+        updateReplaceRow()
         updateCount()
     }
 
@@ -104,20 +132,11 @@ final class FindBarView: NSView, NSTextFieldDelegate {
         addSubview(background)
         self.background = background
 
-        let field = NSTextField()
-        field.placeholderString = "Find"
-        field.font = NSFont.systemFont(ofSize: 13)
-        field.isBezeled = true
-        field.bezelStyle = .roundedBezel
-        field.usesSingleLineMode = true
-        field.cell?.wraps = false
-        field.cell?.isScrollable = true
-        field.delegate = self
-        field.setAccessibilityLabel("Find")
+        disclosureButton = addIconButton("chevron.right", description: "Show Replace", action: #selector(disclosureClicked(_:)))
+        disclosureButton.frame.size = disclosureSize
+
+        field = addField(placeholder: "Find")
         field.toolTip = "Return finds the next match, Shift-Return the previous one"
-        field.sizeToFit()
-        addSubview(field)
-        self.field = field
 
         caseButton = addOptionButton(
             "Aa",
@@ -159,6 +178,16 @@ final class FindBarView: NSView, NSTextFieldDelegate {
         closeButton = addIconButton("xmark", description: "Close", action: #selector(closeClicked(_:)))
         closeButton.toolTip = "Close (Esc)"
 
+        replaceField = addField(placeholder: "Replace")
+        replaceButton = addTextButton("Replace", action: #selector(replaceClicked(_:)))
+        replaceButton.toolTip = "Replace this match and go to the next one (Return in the replace field)"
+        replaceAllButton = addTextButton("Replace All", action: #selector(replaceAllClicked(_:)))
+        replaceAllButton.toolTip = "Replace every match (Option-Return in the replace field)"
+
+        // Tab goes between the two fields; a hidden replace field is skipped.
+        field.nextKeyView = replaceField
+        replaceField.nextKeyView = field
+
         // Over the bar the pointer is an arrow, not the I-beam of the text underneath.
         addTrackingArea(NSTrackingArea(
             rect: .zero,
@@ -168,6 +197,22 @@ final class FindBarView: NSView, NSTextFieldDelegate {
         ))
 
         layoutContent()
+    }
+
+    private func addField(placeholder: String) -> NSTextField {
+        let field = NSTextField()
+        field.placeholderString = placeholder
+        field.font = NSFont.systemFont(ofSize: 13)
+        field.isBezeled = true
+        field.bezelStyle = .roundedBezel
+        field.usesSingleLineMode = true
+        field.cell?.wraps = false
+        field.cell?.isScrollable = true
+        field.delegate = self
+        field.setAccessibilityLabel(placeholder)
+        field.sizeToFit()
+        addSubview(field)
+        return field
     }
 
     private func addOptionButton(_ glyph: String, font: NSFont, bracketed: Bool = false, name: String) -> FindOptionButton {
@@ -181,9 +226,7 @@ final class FindBarView: NSView, NSTextFieldDelegate {
 
     private func addIconButton(_ symbolName: String, description: String, action: Selector) -> NSButton {
         let button = NSButton(title: "", target: self, action: action)
-        let configuration = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
-        button.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: description)?
-            .withSymbolConfiguration(configuration)
+        setSymbol(symbolName, description: description, of: button)
         button.imagePosition = .imageOnly
         button.isBordered = false
         button.contentTintColor = .secondaryLabelColor
@@ -192,37 +235,70 @@ final class FindBarView: NSView, NSTextFieldDelegate {
         return button
     }
 
+    private func setSymbol(_ symbolName: String, description: String, of button: NSButton) {
+        let configuration = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+        button.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: description)?
+            .withSymbolConfiguration(configuration)
+    }
+
+    private func addTextButton(_ title: String, action: Selector) -> NSButton {
+        let button = NSButton(title: title, target: self, action: action)
+        button.controlSize = .small
+        button.font = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
+        button.sizeToFit()
+        addSubview(button)
+        return button
+    }
+
     override func resizeSubviews(withOldSize oldSize: NSSize) {
         layoutContent()
     }
 
-    /// Lays the controls out from the right; the field takes whatever width is left.
+    /// Lays the first row out from the right; the find field takes whatever width is
+    /// left. The replace row lines up under it: its field under the find field, its
+    /// buttons under the toggles.
     private func layoutContent() {
         background.frame = bounds
 
-        func place(_ view: NSView, x: CGFloat, width: CGFloat) {
+        func place(_ view: NSView, x: CGFloat, width: CGFloat, row: Int) {
             let height = view.frame.height
-            view.frame = NSRect(x: x, y: ((bounds.height - height) / 2).rounded(), width: width, height: height)
+            let middle = verticalPadding + rowHeight * (CGFloat(row) + 0.5)
+            view.frame = NSRect(x: x, y: (middle - height / 2).rounded(), width: width, height: height)
         }
+
+        // The disclosure button sits on the left, in the middle of both rows.
+        disclosureButton.frame = NSRect(
+            x: 4,
+            y: ((bounds.height - disclosureSize.height) / 2).rounded(),
+            width: disclosureSize.width,
+            height: disclosureSize.height
+        )
+        let fieldX = disclosureButton.frame.maxX + 2
 
         var x = bounds.width - padding
         for button in [closeButton!, nextButton!, previousButton!] {
             x -= iconButtonSize.width
-            place(button, x: x, width: iconButtonSize.width)
+            place(button, x: x, width: iconButtonSize.width, row: 0)
         }
 
         let countWidth = max(minCountWidth, ceil(countLabel.attributedStringValue.size().width) + 4)
         x -= 4 + countWidth
-        place(countLabel, x: x, width: countWidth)
+        place(countLabel, x: x, width: countWidth, row: 0)
         x -= 4
 
         for button in [regexButton!, diacriticsButton!, wordButton!, caseButton!] {
             x -= toggleSize.width
-            place(button, x: x, width: toggleSize.width)
+            place(button, x: x, width: toggleSize.width, row: 0)
         }
+        let togglesX = x
         x -= 6
 
-        place(field, x: padding, width: max(x - padding, minFieldWidth))
+        let fieldWidth = max(x - fieldX, minFieldWidth)
+        place(field, x: fieldX, width: fieldWidth, row: 0)
+
+        place(replaceField, x: fieldX, width: fieldWidth, row: 1)
+        place(replaceButton, x: togglesX, width: replaceButton.frame.width, row: 1)
+        place(replaceAllButton, x: replaceButton.frame.maxX + 4, width: replaceAllButton.frame.width, row: 1)
     }
 
     override func cursorUpdate(with event: NSEvent) {
@@ -236,10 +312,32 @@ final class FindBarView: NSView, NSTextFieldDelegate {
 
     // MARK: - Using the bar
 
-    /// Puts the cursor in the field, with its text selected so typing replaces it.
+    /// Puts the cursor in the find field, with its text selected so typing replaces it.
     func focusField() {
-        window?.makeFirstResponder(field)
-        field.currentEditor()?.selectAll(nil)
+        focus(field)
+    }
+
+    /// Shows the replace row and puts the cursor in it, or in the find field while
+    /// there's nothing to find yet.
+    func beginReplacing() {
+        setReplaceVisible(true)
+        focus(field.stringValue.isEmpty ? field! : replaceField!)
+    }
+
+    func setReplaceVisible(_ visible: Bool) {
+        guard visible != showsReplace else { return }
+        if !visible, replaceField.currentEditor() != nil {
+            window?.makeFirstResponder(field)
+        }
+        showsReplace = visible
+        updateReplaceRow()
+        onHeightChange?()
+        layoutContent()
+    }
+
+    private func focus(_ textField: NSTextField) {
+        window?.makeFirstResponder(textField)
+        textField.currentEditor()?.selectAll(nil)
     }
 
     /// Searches for `text` from the selection on. In regular expression mode the text is
@@ -259,7 +357,8 @@ final class FindBarView: NSView, NSTextFieldDelegate {
         step(forward: false)
     }
 
-    /// Searches again after `textView` changed, without moving its selection.
+    /// Searches again after the text of `textView` was replaced without a change
+    /// notification, as when the preview is rendered again.
     func textDidChange(in textView: NSTextView) {
         guard textView === target else { return }
         search(revealing: false)
@@ -272,6 +371,7 @@ final class FindBarView: NSView, NSTextFieldDelegate {
     private func search(revealing: Bool) {
         matches = []
         patternError = nil
+        notice = nil
         if let target {
             do {
                 matches = try TextSearch.matches(of: field.stringValue, in: target.string, options: options)
@@ -299,6 +399,7 @@ final class FindBarView: NSView, NSTextFieldDelegate {
             return
         }
 
+        notice = nil
         let selection = target.selectedRange()
         let index: Int
         if forward {
@@ -384,11 +485,19 @@ final class FindBarView: NSView, NSTextFieldDelegate {
         updateCount()
     }
 
+    /// The text was edited, by typing or by a replacement: search again without moving
+    /// the selection.
+    @objc private func targetTextDidChange(_ notification: Notification) {
+        search(revealing: false)
+    }
+
     /// Shows "2 of 5" while a match is selected, or how many there are.
     private func updateCount() {
         let text: String
         if patternError != nil {
             text = "Invalid regex"
+        } else if let notice {
+            text = notice
         } else if field.stringValue.isEmpty {
             text = ""
         } else if matches.isEmpty {
@@ -403,10 +512,130 @@ final class FindBarView: NSView, NSTextFieldDelegate {
         countLabel.toolTip = patternError
         previousButton.isEnabled = !matches.isEmpty
         nextButton.isEnabled = !matches.isEmpty
+        updateReplaceRow()
         if countLabel.stringValue != text {
             countLabel.stringValue = text
             layoutContent()
         }
+    }
+
+    // MARK: - Replacing
+
+    /// Only the editor can be changed: the Markdown preview is rendered from it.
+    private var canReplace: Bool {
+        target?.isEditable == true
+    }
+
+    private func updateReplaceRow() {
+        let replaceRow: [NSView] = [replaceField, replaceButton, replaceAllButton]
+        for view in replaceRow {
+            view.isHidden = !showsReplace
+        }
+        replaceField.isEnabled = canReplace
+        replaceField.toolTip = canReplace
+            ? (options.usesRegex
+                ? "$1, $2… insert the groups the expression captured, \\n a line break and \\t a tab"
+                : nil)
+            : "The Markdown preview can't be changed: turn Markdown off to replace"
+        replaceButton.isEnabled = canReplace && !matches.isEmpty
+        replaceAllButton.isEnabled = canReplace && !matches.isEmpty
+
+        let symbol = showsReplace ? "chevron.down" : "chevron.right"
+        let description = showsReplace ? "Hide Replace" : "Show Replace"
+        if disclosureButton.toolTip != description {
+            setSymbol(symbol, description: description, of: disclosureButton)
+            disclosureButton.toolTip = description
+        }
+    }
+
+    /// Replaces the selected match and selects the next one. With no match selected
+    /// yet, it only selects the next one, so you see what is about to change.
+    private func replaceCurrent() {
+        guard let target, canReplace, let textStorage = target.textStorage, !matches.isEmpty else {
+            NSSound.beep()
+            return
+        }
+        guard let index = currentIndex else {
+            findNext()
+            return
+        }
+
+        let range = matches[index]
+        let replacement: String
+        do {
+            guard let text = try TextSearch.replacement(
+                forMatchAt: range,
+                of: field.stringValue,
+                in: target.string,
+                options: options,
+                template: replaceField.stringValue
+            ) else {
+                findNext()
+                return
+            }
+            replacement = text
+        } catch {
+            NSSound.beep()
+            return
+        }
+
+        target.breakUndoCoalescing()
+        guard target.shouldChangeText(in: range, replacementString: replacement) else { return }
+        textStorage.replaceCharacters(in: range, with: replacement)
+        // Posts the change notification, which searches again.
+        target.didChangeText()
+        target.undoManager?.setActionName("Replace")
+
+        // Carry on from the end of the new text, so it is never matched again.
+        let end = range.location + (replacement as NSString).length
+        target.setSelectedRange(NSRange(location: end, length: 0))
+        if matches.isEmpty {
+            target.scrollRangeToVisible(NSRange(location: end, length: 0))
+        } else {
+            findNext()
+        }
+    }
+
+    /// Replaces every match at once, as one change that a single Undo takes back.
+    private func replaceAll() {
+        guard let target, canReplace, let textStorage = target.textStorage else {
+            NSSound.beep()
+            return
+        }
+
+        let edits: [(range: NSRange, text: String)]
+        do {
+            edits = try TextSearch.replacements(
+                of: field.stringValue,
+                in: target.string,
+                options: options,
+                template: replaceField.stringValue
+            )
+        } catch {
+            NSSound.beep()
+            return
+        }
+        guard !edits.isEmpty else {
+            NSSound.beep()
+            return
+        }
+
+        target.breakUndoCoalescing()
+        guard target.shouldChangeText(
+            inRanges: edits.map { NSValue(range: $0.range) },
+            replacementStrings: edits.map { $0.text }
+        ) else { return }
+        textStorage.beginEditing()
+        // From the end, so the ranges still ahead keep their places.
+        for edit in edits.reversed() {
+            textStorage.replaceCharacters(in: edit.range, with: edit.text)
+        }
+        textStorage.endEditing()
+        target.didChangeText()
+        target.undoManager?.setActionName("Replace All")
+
+        notice = "Replaced \(edits.count)"
+        updateCount()
     }
 
     // MARK: - Options
@@ -446,6 +675,10 @@ final class FindBarView: NSView, NSTextFieldDelegate {
 
     // MARK: - Buttons
 
+    @objc private func disclosureClicked(_ sender: Any?) {
+        setReplaceVisible(!showsReplace)
+    }
+
     @objc private func previousClicked(_ sender: Any?) {
         findPrevious()
     }
@@ -458,21 +691,38 @@ final class FindBarView: NSView, NSTextFieldDelegate {
         onClose?()
     }
 
+    @objc private func replaceClicked(_ sender: Any?) {
+        replaceCurrent()
+    }
+
+    @objc private func replaceAllClicked(_ sender: Any?) {
+        replaceAll()
+    }
+
     // MARK: - NSTextFieldDelegate
 
     func controlTextDidChange(_ obj: Notification) {
+        guard obj.object as? NSTextField === field else { return }
         search(revealing: true)
     }
 
-    /// Return finds the next match and Shift-Return the previous one; Escape closes the bar.
+    /// In the find field Return finds the next match and Shift-Return the previous one;
+    /// in the replace field Return replaces and Option-Return replaces all. Escape
+    /// closes the bar from either.
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
         switch commandSelector {
         case #selector(NSResponder.insertNewline(_:)):
-            if NSApp.currentEvent?.modifierFlags.contains(.shift) == true {
+            if control === replaceField {
+                replaceCurrent()
+            } else if NSApp.currentEvent?.modifierFlags.contains(.shift) == true {
                 findPrevious()
             } else {
                 findNext()
             }
+            return true
+        case #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)):
+            guard control === replaceField else { return false }
+            replaceAll()
             return true
         case #selector(NSResponder.cancelOperation(_:)):
             onClose?()

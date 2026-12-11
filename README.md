@@ -29,11 +29,13 @@ scratchpad.
   nested and task lists, quotes, tables and horizontal rules. Text without any
   formatting, and code copied from an editor or a terminal, is pasted as it is.
   `Edit ▸ Paste as Plain Text` (`⌥⇧⌘V`) pastes without converting.
-- **Find** — `Edit ▸ Find ▸ Find…` (`⌘F`) opens a find box in the top-right
-  corner of the editor, or of the Markdown preview while it's showing. It
-  searches as you type and highlights every match; lit buttons choose whether
-  the search matches case, whole words or diacritics (`a ≠ á`, `n ≠ ñ`), or
-  takes a regular expression. See [Find](#find).
+- **Find and replace** — `Edit ▸ Find ▸ Find…` (`⌘F`) opens a find box in the
+  top-right corner of the editor, or of the Markdown preview while it's
+  showing. It searches as you type and highlights every match; lit buttons
+  choose whether the search matches case, whole words or diacritics
+  (`a ≠ á`, `n ≠ ñ`), or takes a regular expression. `Find and Replace…`
+  (`⌥⌘F`) adds a row to replace one match or all of them. See
+  [Find and replace](#find-and-replace).
 - **Centered / focus layout** — the "Center" switch constrains text to a
   fixed page width and centers it in the window, for a more comfortable
   reading and writing measure on wide screens.
@@ -60,7 +62,7 @@ scratchpad.
 - **Tiny footprint** — a single-window AppKit app with no external
   dependencies, compiled directly with `swiftc`.
 
-## Find
+## Find and replace
 
 `Edit ▸ Find ▸ Find…` (`⌘F`) opens a find box in the top-right corner of the
 text: the editor, or the Markdown preview while it's showing. With text
@@ -92,6 +94,24 @@ with `(?i)`, and `^` and `$` match at the start and end of every line. While
 the expression can't be compiled the box says *Invalid regex*.
 
 The options are remembered between launches.
+
+### Replacing
+
+`Edit ▸ Find ▸ Find and Replace…` (`⌥⌘F`), or the arrow at the left of the
+box, shows a second row with a replace field:
+
+- **Replace** (`Return` in the replace field) replaces the selected match and
+  selects the next one. If no match is selected yet, it selects the next one
+  first, so you see what is about to change.
+- **Replace All** (`⌥Return` in the replace field) replaces every match at
+  once, and the box says how many it replaced.
+- Each replacement is undone with `⌘Z`; Replace All is undone in one step.
+- With a regular expression, `$1`, `$2`… insert the groups it captured and
+  `$0` the whole match; `\n` inserts a line break and `\t` a tab. Otherwise the
+  replacement is inserted exactly as typed.
+
+Only the editor can be changed: while the Markdown preview is showing, the
+replace row is greyed out.
 
 ## LLM Responds
 
@@ -162,8 +182,8 @@ Builds the app and copies it to `/Applications/Scratchpad.app`.
 src/
   main.swift              # App entry point
   AppDelegate.swift        # Window, UI layout, and app lifecycle
-  FindBar.swift            # Find box (search field, option toggles, match highlighting)
-  TextSearch.swift         # Finds matches: case, whole words, diacritics or a regular expression
+  FindBar.swift            # Find and replace box (fields, option toggles, match highlighting)
+  TextSearch.swift         # Finds matches (case, whole words, diacritics, regex) and their replacements
   MarkdownRenderer.swift   # Custom Markdown → NSAttributedString renderer
   RichTextPaste.swift      # Reads pasted rich text (HTML, web archives, RTF) as Markdown
   HTMLParser.swift         # Forgiving HTML parser for pasteboard fragments

@@ -25,14 +25,87 @@ enum TextSearch {
         return literalMatches(of: query, in: text, options: options)
     }
 
-    private static func regexMatches(of pattern: String, in text: String) throws -> [NSRange] {
-        // `^` and `$` match at every line break, as in other editors.
-        let regex = try NSRegularExpression(pattern: pattern, options: [.anchorsMatchLines])
+    /// What replaces every match of `query`, in order: `template` as written or, for a
+    /// regular expression, with its groups and escapes filled in (see `expandingEscapes`).
+    static func replacements(
+        of query: String,
+        in text: String,
+        options: SearchOptions,
+        template: String
+    ) throws -> [(range: NSRange, text: String)] {
+        guard !query.isEmpty, !text.isEmpty else { return [] }
+        guard options.usesRegex else {
+            return literalMatches(of: query, in: text, options: options).map { (range: $0, text: template) }
+        }
+        let regex = try makeRegex(query)
+        let expanded = expandingEscapes(in: template)
+        return regexResults(of: regex, in: text).map {
+            (range: $0.range, text: regex.replacementString(for: $0, in: text, offset: 0, template: expanded))
+        }
+    }
+
+    /// What replaces the match at `range`, one of those `matches(of:in:options:)` found,
+    /// or `nil` if no match is there.
+    static func replacement(
+        forMatchAt range: NSRange,
+        of query: String,
+        in text: String,
+        options: SearchOptions,
+        template: String
+    ) throws -> String? {
+        guard options.usesRegex else { return template }
+        let regex = try makeRegex(query)
         let length = (text as NSString).length
-        // Empty matches, from patterns such as `^` or `a*`, have nothing to highlight.
+        guard range.location < length else { return nil }
+        // Matched from where the match starts, but seeing the text around it, so that
+        // lookbehinds and `^` work as they did when the whole text was searched.
+        let result = regex.firstMatch(
+            in: text,
+            options: [.withTransparentBounds, .withoutAnchoringBounds],
+            range: NSRange(location: range.location, length: length - range.location)
+        )
+        guard let result, NSEqualRanges(result.range, range) else { return nil }
+        return regex.replacementString(for: result, in: text, offset: 0, template: expandingEscapes(in: template))
+    }
+
+    private static func makeRegex(_ pattern: String) throws -> NSRegularExpression {
+        // `^` and `$` match at every line break, as in other editors.
+        try NSRegularExpression(pattern: pattern, options: [.anchorsMatchLines])
+    }
+
+    /// Empty matches, from patterns such as `^` or `a*`, have nothing to highlight or replace.
+    private static func regexResults(of regex: NSRegularExpression, in text: String) -> [NSTextCheckingResult] {
+        let length = (text as NSString).length
         return regex.matches(in: text, range: NSRange(location: 0, length: length))
-            .map(\.range)
-            .filter { $0.length > 0 }
+            .filter { $0.range.length > 0 }
+    }
+
+    private static func regexMatches(of pattern: String, in text: String) throws -> [NSRange] {
+        regexResults(of: try makeRegex(pattern), in: text).map(\.range)
+    }
+
+    /// In a regular expression replacement `\n` is a line break and `\t` a tab, as in other
+    /// editors. Every other backslash pair is left to the template, where `$1` is the
+    /// first group, `\$` a dollar sign and `\\` a backslash.
+    private static func expandingEscapes(in template: String) -> String {
+        var result = ""
+        var characters = template.makeIterator()
+        while let character = characters.next() {
+            guard character == "\\", let next = characters.next() else {
+                result.append(character)
+                continue
+            }
+            switch next {
+            case "n":
+                result.append("\n")
+            case "t":
+                result.append("\t")
+            default:
+                result.append(character)
+                result.append(next)
+            }
+        }
+        return result
     }
 
     private static func literalMatches(of query: String, in text: String, options: SearchOptions) -> [NSRange] {

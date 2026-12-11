@@ -124,14 +124,16 @@ final class BodyView: NSView {
     }
 
     /// Pins the bar to the top-right corner, narrowing it when the editor is narrow.
+    /// It grows downwards when its replace row is shown.
     func layoutFindBar() {
         guard let findBar, findBar.superview === self else { return }
         let width = min(FindBarView.preferredWidth, max(bounds.width - 2 * findBarRightMargin, 0))
+        let height = findBar.preferredHeight
         findBar.frame = NSRect(
             x: bounds.width - findBarRightMargin - width,
-            y: bounds.height - findBarTopMargin - FindBarView.height,
+            y: bounds.height - findBarTopMargin - height,
             width: width,
-            height: FindBarView.height
+            height: height
         )
     }
 }
@@ -290,13 +292,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuI
         let findMenu = NSMenu(title: "Find")
         findMenuItem.submenu = findMenu
 
-        for (title, action, keyEquivalent) in [
-            ("Find…", #selector(showFindBar(_:)), "f"),
-            ("Find Next", #selector(findNextMatch(_:)), "g"),
-            ("Find Previous", #selector(findPreviousMatch(_:)), "G"),
-            ("Use Selection for Find", #selector(useSelectionForFind(_:)), "e"),
-        ] {
-            let item = NSMenuItem(title: title, action: action, keyEquivalent: keyEquivalent)
+        let findItems: [(title: String, action: Selector, key: String, modifiers: NSEvent.ModifierFlags)] = [
+            ("Find…", #selector(showFindBar(_:)), "f", [.command]),
+            ("Find and Replace…", #selector(showFindAndReplace(_:)), "f", [.command, .option]),
+            ("Find Next", #selector(findNextMatch(_:)), "g", [.command]),
+            ("Find Previous", #selector(findPreviousMatch(_:)), "g", [.command, .shift]),
+            ("Use Selection for Find", #selector(useSelectionForFind(_:)), "e", [.command]),
+        ]
+        for entry in findItems {
+            let item = NSMenuItem(title: entry.title, action: entry.action, keyEquivalent: entry.key)
+            item.keyEquivalentModifierMask = entry.modifiers
             item.target = self
             findMenu.addItem(item)
         }
@@ -611,6 +616,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuI
         bar.focusField()
     }
 
+    /// `⌥⌘F` also shows the replace row and puts the cursor in it.
+    @objc func showFindAndReplace(_ sender: Any?) {
+        let bar = presentFindBar()
+        if let selection = selectedTextForFind() {
+            bar.useQuery(selection)
+        }
+        bar.beginReplacing()
+    }
+
     @objc func findNextMatch(_ sender: Any?) {
         presentFindBar().findNext()
     }
@@ -652,9 +666,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuI
     }
 
     private func makeFindBar() -> FindBarView {
-        let bar = FindBarView(frame: NSRect(x: 0, y: 0, width: FindBarView.preferredWidth, height: FindBarView.height))
+        let bar = FindBarView(frame: .zero)
         bar.onClose = { [weak self] in
             self?.hideFindBar()
+        }
+        bar.onHeightChange = { [weak self] in
+            self?.bodyContainer.layoutFindBar()
         }
         bodyContainer.findBar = bar
         findBar = bar
@@ -782,7 +799,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuI
         if let textView = notification.object as? NSTextView {
             defaults.set(textView.string, forKey: key)
             defaults.synchronize()
-            findBar?.textDidChange(in: textView)
         }
     }
 
