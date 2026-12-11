@@ -100,14 +100,14 @@ class NumberedTextView: NSTextView {
         }
         center.addObserver(
             self,
-            selector: #selector(textStorageDidProcessEditing(_:)),
+            selector: #selector(textStorageFinishedEditing(_:)),
             name: NSTextStorage.didProcessEditingNotification,
             object: textStorage
         )
         observedStorage = textStorage
     }
 
-    @objc private func textStorageDidProcessEditing(_ notification: Notification) {
+    @objc private func textStorageFinishedEditing(_ notification: Notification) {
         countsAreStale = true
         guard showsLineNumbers else { return }
         // The lines after an edit may have moved, and the text views only redraw the

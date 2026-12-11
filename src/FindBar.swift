@@ -383,7 +383,7 @@ final class FindBarView: NSView, NSTextFieldDelegate {
 
         if revealing, let target, !matches.isEmpty {
             let index = firstMatch(startingAtOrAfter: target.selectedRange().location)
-            select(index < matches.count ? index : 0)
+            selectMatch(index < matches.count ? index : 0)
         } else {
             updateCount()
         }
@@ -409,7 +409,7 @@ final class FindBarView: NSView, NSTextFieldDelegate {
             let previous = firstMatch(startingAtOrAfter: selection.location) - 1
             index = previous >= 0 ? previous : matches.count - 1
         }
-        select(index)
+        selectMatch(index)
     }
 
     /// The index of the first match that starts at or after `location`, or `matches.count`.
@@ -436,7 +436,7 @@ final class FindBarView: NSView, NSTextFieldDelegate {
         return index
     }
 
-    private func select(_ index: Int) {
+    private func selectMatch(_ index: Int) {
         guard let target else { return }
         let range = matches[index]
         target.setSelectedRange(range)
