@@ -1,10 +1,14 @@
 import AppKit
 
-/// A text view that can show line numbers in its left margin.
+/// A text view that can show line numbers in a gutter left of its text, as code
+/// editors do.
 ///
 /// The editor numbers its lines. The Markdown preview shows, beside each rendered
 /// paragraph, the number of the Markdown line it came from, so a number points at the
 /// same text in both views.
+///
+/// The numbers are drawn by a view of their own over the scroll view rather than by
+/// the text view, so they show however AppKit draws and scrolls the text.
 class NumberedTextView: NSTextView {
     enum Numbering {
         /// Every line of the text, as the editor shows it. A wrapped line has one number.
@@ -48,6 +52,8 @@ class NumberedTextView: NSTextView {
     private var countsAreStale = true
     private weak var observedStorage: NSTextStorage?
     private var marginUpdateIsPending = false
+    private let gutter = LineNumberGutter(frame: .zero)
+    private weak var observedClipView: NSClipView?
 
     /// Sets the space around the text, which line numbers widen as they need.
     func setMargins(_ margins: NSSize) {
@@ -63,7 +69,6 @@ class NumberedTextView: NSTextView {
         observeTextStorage()
         countsAreStale = true
         applyMargins()
-        needsDisplay = true
     }
 
     private func applyMargins() {
@@ -71,6 +76,7 @@ class NumberedTextView: NSTextView {
         if textContainerInset != inset {
             textContainerInset = inset
         }
+        layoutGutter()
     }
 
     /// Wide enough for the largest number, with at least two digits so it doesn't grow
@@ -84,10 +90,69 @@ class NumberedTextView: NSTextView {
         return ceil(gutterLeading + CGFloat(digits) * digitWidth + gutterGap)
     }
 
-    /// The strip left of the text that is on screen.
-    private var gutterRect: NSRect {
-        let visible = visibleRect
-        return NSRect(x: 0, y: visible.minY, width: textContainerOrigin.x, height: visible.height)
+    // MARK: - The gutter
+
+    override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        installGutter()
+    }
+
+    /// Puts the gutter over the scroll view, beside the clip view the text scrolls in.
+    private func installGutter() {
+        guard let scrollView = enclosingScrollView else { return }
+        if gutter.superview !== scrollView {
+            gutter.removeFromSuperview()
+            gutter.textView = self
+            if #available(macOS 14, *) {
+                gutter.clipsToBounds = true
+            }
+            let clipView = scrollView.contentView
+            scrollView.addSubview(gutter, positioned: .above, relativeTo: clipView)
+
+            // The numbers follow the text as it scrolls, and the gutter the clip view's size.
+            clipView.postsBoundsChangedNotifications = true
+            clipView.postsFrameChangedNotifications = true
+            let center = NotificationCenter.default
+            if let observedClipView {
+                center.removeObserver(self, name: NSView.boundsDidChangeNotification, object: observedClipView)
+                center.removeObserver(self, name: NSView.frameDidChangeNotification, object: observedClipView)
+            }
+            observedClipView = clipView
+            center.addObserver(
+                self,
+                selector: #selector(clipViewMoved(_:)),
+                name: NSView.boundsDidChangeNotification,
+                object: clipView
+            )
+            center.addObserver(
+                self,
+                selector: #selector(clipViewMoved(_:)),
+                name: NSView.frameDidChangeNotification,
+                object: clipView
+            )
+        }
+        layoutGutter()
+    }
+
+    @objc private func clipViewMoved(_ notification: Notification) {
+        layoutGutter()
+    }
+
+    /// Places the gutter just left of the text, over the text view's left margin, and
+    /// as tall as the part of the text on screen.
+    private func layoutGutter() {
+        guard let scrollView = enclosingScrollView, gutter.superview === scrollView else { return }
+        gutter.isHidden = !showsLineNumbers
+        guard showsLineNumbers else { return }
+
+        let clip = scrollView.contentView.frame
+        let textLeft = scrollView.convert(NSPoint(x: textContainerOrigin.x, y: 0), from: self).x
+        let left = max(clip.minX, textLeft - gutterWidth)
+        let frame = NSRect(x: left, y: clip.minY, width: max(textLeft - left, 0), height: clip.height)
+        if gutter.frame != frame {
+            gutter.frame = frame
+        }
+        gutter.needsDisplay = true
     }
 
     // MARK: - Following the text
@@ -110,9 +175,8 @@ class NumberedTextView: NSTextView {
     @objc private func textStorageFinishedEditing(_ notification: Notification) {
         countsAreStale = true
         guard showsLineNumbers else { return }
-        // The lines after an edit may have moved, and the text views only redraw the
-        // text itself, so the numbers on screen are drawn again too.
-        setNeedsDisplay(gutterRect)
+        // The lines after an edit may have moved, so the numbers are drawn again.
+        gutter.needsDisplay = true
 
         // The margin widens once the numbers need another digit. Insets aren't changed
         // while the text storage is still processing the edit.
@@ -133,7 +197,7 @@ class NumberedTextView: NSTextView {
     ) {
         super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelectingFlag)
         if showsLineNumbers, numbering == .lines {
-            setNeedsDisplay(gutterRect)
+            gutter.needsDisplay = true
         }
     }
 
@@ -175,28 +239,27 @@ class NumberedTextView: NSTextView {
 
     // MARK: - Drawing
 
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        drawLineNumbers(in: dirtyRect)
-    }
-
-    private func drawLineNumbers(in dirtyRect: NSRect) {
+    /// Draws the numbers of the lines on screen into the gutter.
+    fileprivate func drawLineNumbers(in gutter: LineNumberGutter) {
         guard showsLineNumbers, let layoutManager, let textContainer else { return }
-        let origin = textContainerOrigin
-        let right = origin.x - gutterGap
-        guard dirtyRect.minX < right else { return }
         updateCountsIfNeeded()
 
+        let origin = textContainerOrigin
+        let right = gutter.bounds.maxX - gutterGap
         let text = string as NSString
         let font = lineNumberFont
         let currentLine = numbering == .lines ? currentLineNumber() : nil
+        // Both views are flipped and only scroll apart vertically: a line's place in the
+        // gutter is its place in the text view moved by this much.
+        let offset = gutter.convert(NSPoint.zero, from: self).y
 
-        // The line fragments that cross the area being drawn.
+        // The line fragments of the text on screen.
+        let visible = visibleRect
         let area = NSRect(
             x: 0,
-            y: dirtyRect.minY - origin.y,
+            y: visible.minY - origin.y,
             width: textContainer.size.width,
-            height: dirtyRect.height
+            height: visible.height
         )
         let glyphs = layoutManager.glyphRange(forBoundingRect: area, in: textContainer)
         // Table cells side by side share a number: it's drawn once, by the first cell.
@@ -206,24 +269,23 @@ class NumberedTextView: NSTextView {
             guard let number = self.lineNumber(startingAt: index, in: text), number != lastNumber else { return }
             lastNumber = number
             let baseline = origin.y + fragment.minY + layoutManager.location(forGlyphAt: fragmentGlyphs.location).y
-            self.drawLineNumber(number, baseline: baseline, right: right, font: font, isCurrent: number == currentLine)
+            self.drawLineNumber(number, baseline: baseline + offset, right: right, font: font, isCurrent: number == currentLine)
         }
 
-        // The empty line after a final line break has no glyphs of its own.
+        // The empty line after a final line break, or in an empty text, has no glyphs.
         if numbering == .lines, layoutManager.extraLineFragmentTextContainer === textContainer {
-            let fragment = layoutManager.extraLineFragmentRect.offsetBy(dx: 0, dy: origin.y)
-            if fragment.maxY >= dirtyRect.minY, fragment.minY <= dirtyRect.maxY {
-                let number = lineStarts.count
-                let ascender = (typingAttributes[.font] as? NSFont)?.ascender ?? font.ascender
-                drawLineNumber(number, baseline: fragment.minY + ascender, right: right, font: font, isCurrent: number == currentLine)
-            }
+            let fragment = layoutManager.extraLineFragmentRect
+            let typingFont = (typingAttributes[.font] as? NSFont) ?? self.font ?? font
+            let baseline = origin.y + fragment.minY + layoutManager.defaultBaselineOffset(for: typingFont)
+            let number = lineStarts.count
+            drawLineNumber(number, baseline: baseline + offset, right: right, font: font, isCurrent: number == currentLine)
         }
     }
 
     private func drawLineNumber(_ number: Int, baseline: CGFloat, right: CGFloat, font: NSFont, isCurrent: Bool) {
         let label = NSAttributedString(string: String(number), attributes: [
             .font: font,
-            .foregroundColor: isCurrent ? NSColor.secondaryLabelColor : NSColor.tertiaryLabelColor,
+            .foregroundColor: isCurrent ? NSColor.labelColor : NSColor.secondaryLabelColor,
         ])
         let width = label.size().width
         label.draw(at: NSPoint(x: right - width, y: baseline - font.ascender))
@@ -272,5 +334,20 @@ class NumberedTextView: NSTextView {
             }
         }
         return low
+    }
+}
+
+/// The column of line numbers beside a `NumberedTextView`. It stays in place over the
+/// scroll view while the text scrolls, and lets clicks through to the text view.
+private final class LineNumberGutter: NSView {
+    weak var textView: NumberedTextView?
+
+    override var isFlipped: Bool { true }
+    override var isOpaque: Bool { false }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        textView?.drawLineNumbers(in: self)
     }
 }

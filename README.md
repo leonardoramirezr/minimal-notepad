@@ -189,7 +189,7 @@ src/
   main.swift              # App entry point
   AppDelegate.swift        # Window, UI layout, and app lifecycle
   FindBar.swift            # Find and replace box (fields, option toggles, match highlighting)
-  NumberedTextView.swift   # Text view with line numbers in its margin (editor and preview)
+  NumberedTextView.swift   # Text view with a line-number gutter (editor and preview)
   TextSearch.swift         # Finds matches (case, whole words, diacritics, regex) and their replacements
   MarkdownRenderer.swift   # Custom Markdown → NSAttributedString renderer
   RichTextPaste.swift      # Reads pasted rich text (HTML, web archives, RTF) as Markdown
