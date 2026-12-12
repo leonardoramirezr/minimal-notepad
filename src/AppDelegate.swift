@@ -1,7 +1,7 @@
 import AppKit
 import Foundation
 
-class EditorTextView: NSTextView {
+class EditorTextView: NumberedTextView {
     private var isPastingPlainText = false
 
     /// Rich text (from a browser, Word, Google Docs, Pages, Notes…) is pasted as its Markdown.
@@ -110,6 +110,34 @@ class EditorTextView: NSTextView {
     }
 }
 
+/// Holds the editor or the Markdown preview, with the find bar floating over its top-right corner.
+final class BodyView: NSView {
+    weak var findBar: FindBarView?
+
+    private let findBarTopMargin: CGFloat = 8
+    /// Leaves room for the scroller.
+    private let findBarRightMargin: CGFloat = 20
+
+    override func resizeSubviews(withOldSize oldSize: NSSize) {
+        super.resizeSubviews(withOldSize: oldSize)
+        layoutFindBar()
+    }
+
+    /// Pins the bar to the top-right corner, narrowing it when the editor is narrow.
+    /// It grows downwards when its replace row is shown.
+    func layoutFindBar() {
+        guard let findBar, findBar.superview === self else { return }
+        let width = min(FindBarView.preferredWidth, max(bounds.width - 2 * findBarRightMargin, 0))
+        let height = findBar.preferredHeight
+        findBar.frame = NSRect(
+            x: bounds.width - findBarRightMargin - width,
+            y: bounds.height - findBarTopMargin - height,
+            width: width,
+            height: height
+        )
+    }
+}
+
 class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuItemValidation {
     var window: NSWindow!
     let defaults = UserDefaults.standard
@@ -124,14 +152,29 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuI
     var isLLMPanelVisible: Bool { llmPanel?.superview != nil }
 
     var editScrollView: NSScrollView!
-    var textView: NSTextView!
+    var textView: EditorTextView!
 
     var previewScrollView: NSScrollView!
-    var previewTextView: NSTextView!
+    var previewTextView: NumberedTextView!
 
     var markdownSwitch: NSSwitch!
     var centerSwitch: NSSwitch!
-    var bodyContainer: NSView!
+    var lineNumbersSwitch: NSSwitch!
+
+    let lineNumbersKey = "showsLineNumbers"
+    var showsLineNumbers = false
+    var bodyContainer: BodyView!
+
+    var findBar: FindBarView?
+    var isFindBarVisible: Bool { findBar?.superview != nil }
+
+    /// Whichever of the editor and the Markdown preview is showing.
+    var visibleTextView: NSTextView {
+        if markdownSwitch.state == .on {
+            return previewTextView
+        }
+        return textView
+    }
 
     let topBarHeight: CGFloat = 32
 
@@ -156,6 +199,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuI
         registerBundledFonts()
         fontSize = storedFontSize()
         typeface = defaults.string(forKey: typefaceKey).flatMap(Typeface.init(rawValue:)) ?? .serif
+        showsLineNumbers = defaults.bool(forKey: lineNumbersKey)
 
         let windowWidth: CGFloat = 600
         let windowHeight: CGFloat = 432
@@ -166,7 +210,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuI
         let topBar = makeTopBar(width: windowWidth, containerHeight: windowHeight)
         container.addSubview(topBar)
 
-        let body = NSView(frame: NSRect(x: 0, y: 0, width: windowWidth, height: windowHeight - topBarHeight))
+        let body = BodyView(frame: NSRect(x: 0, y: 0, width: windowWidth, height: windowHeight - topBarHeight))
         body.autoresizingMask = [.width, .height]
         body.autoresizesSubviews = true
         container.addSubview(body)
@@ -174,6 +218,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuI
 
         setUpEditView(in: body)
         setUpPreviewView()
+        applyLineNumberFontSize()
+        setLineNumbersVisible(showsLineNumbers)
 
         let splitView = NSSplitView(frame: container.frame)
         splitView.isVertical = true
@@ -251,11 +297,39 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuI
         editMenu.addItem(plainPasteItem)
         editMenu.addItem(NSMenuItem.separator())
         editMenu.addItem(withTitle: "Select All", action: Selector(("selectAll:")), keyEquivalent: "a")
+        editMenu.addItem(NSMenuItem.separator())
+
+        let findMenuItem = NSMenuItem(title: "Find", action: nil, keyEquivalent: "")
+        editMenu.addItem(findMenuItem)
+        let findMenu = NSMenu(title: "Find")
+        findMenuItem.submenu = findMenu
+
+        let findItems: [(title: String, action: Selector, key: String, modifiers: NSEvent.ModifierFlags)] = [
+            ("Find…", #selector(showFindBar(_:)), "f", [.command]),
+            ("Find and Replace…", #selector(showFindAndReplace(_:)), "f", [.command, .option]),
+            ("Find Next", #selector(findNextMatch(_:)), "g", [.command]),
+            ("Find Previous", #selector(findPreviousMatch(_:)), "g", [.command, .shift]),
+            ("Use Selection for Find", #selector(useSelectionForFind(_:)), "e", [.command]),
+        ]
+        for entry in findItems {
+            let item = NSMenuItem(title: entry.title, action: entry.action, keyEquivalent: entry.key)
+            item.keyEquivalentModifierMask = entry.modifiers
+            item.target = self
+            findMenu.addItem(item)
+        }
 
         let viewMenuItem = NSMenuItem()
         mainMenu.addItem(viewMenuItem)
         let viewMenu = NSMenu(title: "View")
         viewMenuItem.submenu = viewMenu
+
+        let lineNumbersItem = NSMenuItem(
+            title: "Show Line Numbers",
+            action: #selector(toggleLineNumbers(_:)),
+            keyEquivalent: ""
+        )
+        lineNumbersItem.target = self
+        viewMenu.addItem(lineNumbersItem)
 
         let llmPanelItem = NSMenuItem(
             title: "Show LLM Responds",
@@ -364,10 +438,30 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuI
         )
         centerLabel.autoresizingMask = [.minXMargin]
 
+        let (lineNumbersToggle, lineNumbersLabel) = makeToggleGroup(
+            title: "Line numbers",
+            action: #selector(toggleLineNumbers(_:))
+        )
+        self.lineNumbersSwitch = lineNumbersToggle
+
+        lineNumbersToggle.frame.origin = NSPoint(
+            x: centerLabel.frame.minX - groupSpacing - lineNumbersToggle.frame.width,
+            y: (topBarHeight - lineNumbersToggle.frame.height) / 2
+        )
+        lineNumbersToggle.autoresizingMask = [.minXMargin]
+
+        lineNumbersLabel.frame.origin = NSPoint(
+            x: lineNumbersToggle.frame.minX - spacing - lineNumbersLabel.frame.width,
+            y: (topBarHeight - lineNumbersLabel.frame.height) / 2
+        )
+        lineNumbersLabel.autoresizingMask = [.minXMargin]
+
         topBar.addSubview(markdownLabel)
         topBar.addSubview(markdownToggle)
         topBar.addSubview(centerLabel)
         topBar.addSubview(centerToggle)
+        topBar.addSubview(lineNumbersLabel)
+        topBar.addSubview(lineNumbersToggle)
 
         return topBar
     }
@@ -377,10 +471,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuI
         scrollView.hasVerticalScroller = true
         scrollView.autoresizingMask = [.width, .height]
 
-        let textView = EditorTextView(frame: scrollView.bounds)
+        // TextKit 1, like the preview: the find bar highlights matches with temporary
+        // attributes, which TextKit 2 text views don't reliably draw.
+        let textView = EditorTextView(usingTextLayoutManager: false)
+        textView.frame = scrollView.bounds
+        textView.textContainer?.containerSize = NSSize(
+            width: scrollView.bounds.width,
+            height: CGFloat.greatestFiniteMagnitude
+        )
+        textView.textContainer?.widthTracksTextView = true
         textView.isRichText = false
         textView.font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
-        textView.textContainerInset = editBaseInset
+        textView.setMargins(editBaseInset)
         textView.string = defaults.string(forKey: key) ?? ""
         textView.autoresizingMask = [.width, .height]
         textView.isVerticallyResizable = true
@@ -410,12 +512,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuI
         scrollView.hasVerticalScroller = true
         scrollView.autoresizingMask = [.width, .height]
 
-        let textView = NSTextView(frame: scrollView.bounds)
+        // TextKit 1, which tables need anyway, so the find bar can highlight matches.
+        let textView = NumberedTextView(usingTextLayoutManager: false)
+        // Beside each paragraph, the number of the Markdown line it came from.
+        textView.numbering = .markdownSource
+        textView.frame = scrollView.bounds
+        textView.textContainer?.containerSize = NSSize(
+            width: scrollView.bounds.width,
+            height: CGFloat.greatestFiniteMagnitude
+        )
+        textView.textContainer?.widthTracksTextView = true
         textView.isRichText = true
         textView.isEditable = false
         textView.isSelectable = true
         textView.drawsBackground = true
-        textView.textContainerInset = previewBaseInset
+        textView.setMargins(previewBaseInset)
         textView.autoresizingMask = [.width, .height]
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = true
@@ -434,14 +545,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuI
             renderPreview()
             editScrollView.removeFromSuperview()
             previewScrollView.frame = bodyContainer.bounds
-            bodyContainer.addSubview(previewScrollView)
+            // Below the find bar, if it's open.
+            bodyContainer.addSubview(previewScrollView, positioned: .below, relativeTo: nil)
         } else {
             previewScrollView.removeFromSuperview()
             editScrollView.frame = bodyContainer.bounds
-            bodyContainer.addSubview(editScrollView)
+            bodyContainer.addSubview(editScrollView, positioned: .below, relativeTo: nil)
             window.makeFirstResponder(textView)
         }
         updateCenteringInsets()
+        if isFindBarVisible {
+            findBar?.target = visibleTextView
+        }
     }
 
     @objc func toggleCenteredLayout(_ sender: NSSwitch) {
@@ -459,15 +574,40 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuI
         applyCentering(to: previewTextView, baseInset: previewBaseInset)
     }
 
-    private func applyCentering(to textView: NSTextView, baseInset: NSSize) {
+    private func applyCentering(to textView: NumberedTextView, baseInset: NSSize) {
         guard let clipWidth = textView.enclosingScrollView?.contentView.bounds.width, clipWidth > 0 else { return }
 
         if isCentered {
             let inset = max((clipWidth - pageWidth) / 2, centerMinMargin)
-            textView.textContainerInset = NSSize(width: inset, height: baseInset.height)
+            textView.setMargins(NSSize(width: inset, height: baseInset.height))
         } else {
-            textView.textContainerInset = baseInset
+            textView.setMargins(baseInset)
         }
+    }
+
+    // MARK: - Line numbers
+
+    @objc func toggleLineNumbers(_ sender: Any?) {
+        if let toggle = sender as? NSSwitch {
+            setLineNumbersVisible(toggle.state == .on)
+        } else {
+            setLineNumbersVisible(!showsLineNumbers)
+        }
+    }
+
+    /// Line numbers show in the editor and in the Markdown preview, and are remembered.
+    private func setLineNumbersVisible(_ visible: Bool) {
+        showsLineNumbers = visible
+        defaults.set(visible, forKey: lineNumbersKey)
+        lineNumbersSwitch.state = visible ? .on : .off
+        textView.showsLineNumbers = visible
+        previewTextView.showsLineNumbers = visible
+    }
+
+    /// The numbers are a little smaller than the text beside them.
+    private func applyLineNumberFontSize() {
+        textView.lineNumberFontSize = max((fontSize * 0.8).rounded(), 9)
+        previewTextView.lineNumberFontSize = max((previewBaseSize * 0.8).rounded(), 9)
     }
 
     // MARK: - Settings
@@ -508,6 +648,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuI
         defaults.set(Double(size), forKey: fontSizeKey)
 
         textView.font = NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
+        applyLineNumberFontSize()
         if markdownSwitch.state == .on {
             renderPreview()
         }
@@ -529,6 +670,88 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuI
         previewTextView.textStorage?.setAttributedString(
             MarkdownRenderer.render(textView.string, baseSize: previewBaseSize, typeface: typeface)
         )
+        findBar?.textDidChange(in: previewTextView)
+    }
+
+    // MARK: - Find
+
+    /// `⌘F` from the editor searches for the selected text, if it's short enough.
+    @objc func showFindBar(_ sender: Any?) {
+        let bar = presentFindBar()
+        if let selection = selectedTextForFind() {
+            bar.useQuery(selection)
+        }
+        bar.focusField()
+    }
+
+    /// `⌥⌘F` also shows the replace row and puts the cursor in it.
+    @objc func showFindAndReplace(_ sender: Any?) {
+        let bar = presentFindBar()
+        if let selection = selectedTextForFind() {
+            bar.useQuery(selection)
+        }
+        bar.beginReplacing()
+    }
+
+    @objc func findNextMatch(_ sender: Any?) {
+        presentFindBar().findNext()
+    }
+
+    @objc func findPreviousMatch(_ sender: Any?) {
+        presentFindBar().findPrevious()
+    }
+
+    /// Searches for the selected text without leaving the editor.
+    @objc func useSelectionForFind(_ sender: Any?) {
+        guard let selection = selectedTextForFind() else {
+            NSSound.beep()
+            return
+        }
+        presentFindBar().useQuery(selection)
+    }
+
+    /// The selection in the text being searched, while that text has the focus and the
+    /// selection is short enough to search for: one line, up to 1,000 characters.
+    private func selectedTextForFind() -> String? {
+        let view = visibleTextView
+        guard window.firstResponder === view else { return nil }
+        let range = view.selectedRange()
+        guard range.length > 0, range.length <= 1000 else { return nil }
+        let text = (view.string as NSString).substring(with: range)
+        guard !text.contains(where: \.isNewline) else { return nil }
+        return text
+    }
+
+    /// Shows the find bar, if it isn't showing yet, without moving the focus.
+    private func presentFindBar() -> FindBarView {
+        let bar = findBar ?? makeFindBar()
+        if bar.superview == nil {
+            bodyContainer.addSubview(bar)
+            bodyContainer.layoutFindBar()
+            bar.target = visibleTextView
+        }
+        return bar
+    }
+
+    private func makeFindBar() -> FindBarView {
+        let bar = FindBarView(frame: .zero)
+        bar.onClose = { [weak self] in
+            self?.hideFindBar()
+        }
+        bar.onHeightChange = { [weak self] in
+            self?.bodyContainer.layoutFindBar()
+        }
+        bodyContainer.findBar = bar
+        findBar = bar
+        return bar
+    }
+
+    /// Removes the highlights and goes back to the text, with the current match selected.
+    private func hideFindBar() {
+        guard let bar = findBar, bar.superview != nil else { return }
+        bar.target = nil
+        bar.removeFromSuperview()
+        window.makeFirstResponder(visibleTextView)
     }
 
     // MARK: - LLM Responds
@@ -570,7 +793,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuI
         guard let panel = llmPanel else { return }
         saveLLMPanelState()
         if let responder = window.firstResponder as? NSView, responder.isDescendant(of: panel) {
-            window.makeFirstResponder(markdownSwitch.state == .on ? previewTextView : textView)
+            window.makeFirstResponder(visibleTextView)
         }
         panel.removeFromSuperview()
         splitView.adjustSubviews()
@@ -629,10 +852,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSSplitViewDelegate, NSMenuI
         case #selector(toggleLLMPanel(_:)):
             menuItem.title = isLLMPanelVisible ? "Hide LLM Responds" : "Show LLM Responds"
             return true
+        case #selector(toggleLineNumbers(_:)):
+            menuItem.title = showsLineNumbers ? "Hide Line Numbers" : "Show Line Numbers"
+            return true
         case #selector(requestLLMResponse(_:)):
             return llmPanel?.isResponding != true
         case #selector(stopLLMResponse(_:)):
             return llmPanel?.isResponding == true
+        case #selector(useSelectionForFind(_:)):
+            return selectedTextForFind() != nil
         default:
             return true
         }
